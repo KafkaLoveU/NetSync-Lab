@@ -1,0 +1,48 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+
+/**
+ * 命中延迟补偿（rewind）的常量与数据结构。
+ * 数值真源 = D:\UE\NetSync-Lab\PLAN.md §3.3.1；改数值只改那里，这里同步。
+ * 本文件与桌面学习路线图 docx 不带任何数值。
+ */
+
+/** 全部时间量统一为 double 秒；角度为「度」。 */
+namespace RewindConstants
+{
+	constexpr double TickInterval        = 1.0 / 30.0;  // 服务器 tick，当前沿用引擎 BaseEngine.ini 默认 NetServerMaxTickRate=30
+	constexpr double InterpWindowDemo    = 0.100;       // demo 客户端实际插值窗口
+	constexpr double WarnInterpWindow    = 0.150;       // 超过只记 verbose
+	constexpr double MaxInterpWindow     = 0.200;       // 客户端上报 lerp_msec 的唯一上界
+	constexpr double MaxRewind           = 1.000;       // 快照缓冲长度
+	constexpr double MinRewind           = 0.000;       // 防回拨到未来
+	constexpr double MaxAimDeviationDeg  = 90.0;        // aim 与服务器记录历史朝向夹角上限；防瞬移甩狙，不防正常转身
+
+	// LatencyScaleUncalibrated 是标定前哨兵：Phase 3 两阶段标定后**由人**替换，实现阶段不许删它、也不许填默认值。
+	// 语义：LatencySeconds（目标 = 真实 RTT，秒）= ExactPing（毫秒）* LatencyScaleUncalibrated。
+	// 候选是四格（见 PLAN §5 的二维表）：
+	//   基准 S_recv（本项目）  ：0.001 = ExactPing 是 RTT / 0.002 = 是单程
+	//   基准 T_c（证伪对照臂） ：0.0005 = ExactPing 是 RTT / 0.001 = 是单程
+	// 注意 0.001 在两种组合里都出现、数值相同而物理结论相反 → 必须先探针定 ping 语义（定「行」）。
+	constexpr double LatencyScaleUncalibrated = -1.0;
+
+	static_assert(WarnInterpWindow > InterpWindowDemo && MaxInterpWindow > WarnInterpWindow,
+		"插值窗口阈值顺序被破坏：告警分级会静默失效");
+}
+
+/**
+ * 单个目标在某一服务器 tick 的快照。
+ * 不移动实体：判定时用本结构里的 Transform + 碰撞体尺寸直接构造 query。
+ */
+struct FNetSnapshot
+{
+	int64 Tick = 0;
+	FTransform Transform = FTransform::Identity;
+	float CapsuleRadius = 0.f;
+	float CapsuleHalfHeight = 0.f;
+	bool bCrouched = false;
+	double Timestamp = 0.0;  // 服务器自建 double 轴（秒），与 URewindSubsystem::ServerTimeSeconds 同域
+};

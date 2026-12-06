@@ -1,0 +1,426 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#include "RewindSubsystem.h"
+
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "Components/CapsuleComponent.h"
+#include "GameFramework/Pawn.h"
+#include "Stats/Stats.h"
+#include "DrawDebugHelpers.h"
+#include "HitTest.h"
+#include "RewindCVars.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogRewindSubsystem, Log, All);
+
+// —— CVar 定义（声明在 RewindCVars.h；这里**不带 static**，否则跨 TU 引用不到）——
+// 为什么用 CVar：URewindSubsystem 是 UTickableWorldSubsystem，没有细节面板入口，
+// UPROPERTY(EditAnywhere) 在标定现场拿不到手；CVar 能 PIE 运行时直接敲、也能固化进 ini。
+TAutoConsoleVariable<float> CVarLatencyScale(
+	TEXT("rewind.LatencyScale"), -1.0f,
+	TEXT("ExactPing(ms)→秒 系数，目标恒为真实 RTT。标定前 -1（哨兵，会早退打 Error）；")
+	TEXT("0.001=ping是RTT(S_recv基准) / 0.002=ping是单程(S_recv基准) / 0.0005=旧公式对照臂"),
+	ECVF_Cheat);
+
+TAutoConsoleVariable<int32> CVarDemoDrive(
+	TEXT("rewind.DemoDrive"), 1,
+	TEXT("1=自动登记 Pawn 并驱动靶子往返；0=停装置（RecordSnapshots 不受影响）"), ECVF_Cheat);
+
+TAutoConsoleVariable<int32> CVarDemoFakeAttack(
+	TEXT("rewind.DemoFakeAttack"), 1,
+	TEXT("1=每 Interval 秒跑一次 demo 假攻击（落点恒在攻击线上，与回退量无关，标定时必须关）"), ECVF_Cheat);
+
+TAutoConsoleVariable<float> CVarDemoRttMs(
+	TEXT("rewind.DemoRttMs"), 100.0f,
+	TEXT("demo 固定往返延迟(ms)，1:1 计入回退量。-1 = 不覆盖，走真实 ping × LatencyScale"), ECVF_Cheat);
+
+TAutoConsoleVariable<float> CVarDemoAttackInterval(
+	TEXT("rewind.DemoAttackInterval"), 2.0f,
+	TEXT("demo 假攻击间隔(秒)"), ECVF_Cheat);
+
+TAutoConsoleVariable<float> CVarDemoDriveRange(
+	TEXT("rewind.DemoDriveRange"), 600.0f,
+	TEXT("靶子沿 Y 轴往返半幅(cm)"), ECVF_Cheat);
+
+TAutoConsoleVariable<float> CVarDemoDriveSpeed(
+	TEXT("rewind.DemoDriveSpeed"), 600.0f,
+	TEXT("靶子移动速度(cm/s)"), ECVF_Cheat);
+
+bool URewindSubsystem::ShouldCreateSubsystem(UObject* Outer) const
+{
+	// 必须先调 Super：它做 world type 校验，挡掉编辑器预览世界 / inactive world。
+	if (!Super::ShouldCreateSubsystem(Outer))
+	{
+		return false;
+	}
+
+	const UWorld* World = Cast<UWorld>(Outer);
+	if (!World)
+	{
+		return false;
+	}
+
+	// 只在服务器创建。监听服务器与专用服务器都要；客户端不各跑一份快照缓冲。
+	return World->GetNetMode() != NM_Client;
+}
+
+void URewindSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+{
+	Super::Initialize(Collection);
+	ServerTimeSeconds = 0.0;
+	TickIndex = 0;
+	SnapshotBuffers.Reset();
+	DemoDiscoverTimer = 0.0f;
+	DemoAttackTimer = 0.0f;
+	DemoDriveDirection = 1.0f;
+	DemoDriveOffset = 0.0f;
+	DemoTarget.Reset();
+	bDemoBaseCaptured = false;
+	DemoBaseLocation = FVector::ZeroVector;
+	const double Scale = static_cast<double>(CVarLatencyScale.GetValueOnGameThread());
+	const TCHAR* ScaleMeaning =
+		  FMath::IsNearlyEqual(Scale, 0.001,  1e-6) ? TEXT("ping当往返 → Latency=RTT，回退 RTT+I")
+		: FMath::IsNearlyEqual(Scale, 0.002,  1e-6) ? TEXT("ping当单程 → Latency=RTT，回退 RTT+I")
+		: FMath::IsNearlyEqual(Scale, 0.0005, 1e-6) ? TEXT("旧公式对照臂 → Latency=RTT/2，回退 RTT/2+I")
+		: (Scale > 0.0)                             ? TEXT("自定义系数")
+		:                                             TEXT("哨兵未标定（实际使用时早退打 Error）");
+	const double DemoRtt = static_cast<double>(CVarDemoRttMs.GetValueOnGameThread());
+	UE_LOG(LogRewindSubsystem, Log,
+		TEXT("[REWIND] LatencyScale=%.5f (%s) | DemoDrive=%d DemoFakeAttack=%d DemoRttMs=%.0f(%s) | I=%.0fms"),
+		Scale, ScaleMeaning,
+		CVarDemoDrive.GetValueOnGameThread(), CVarDemoFakeAttack.GetValueOnGameThread(),
+		DemoRtt, DemoRtt < 0.0 ? TEXT("走真实 ping") : TEXT("覆盖中"),
+		RewindConstants::InterpWindowDemo * 1000.0);
+}
+
+void URewindSubsystem::Deinitialize()
+{
+	SnapshotBuffers.Reset();
+	Super::Deinitialize();
+}
+
+void URewindSubsystem::Tick(float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	if (!IsRunningAuthority())
+	{
+		return;
+	}
+
+	// 单一 double 时间轴：累加 DeltaSeconds；TickIndex 只自增、绝不参与时间累加。
+	ServerTimeSeconds += static_cast<double>(DeltaTime);
+	++TickIndex;
+
+	RecordSnapshots();
+
+	// 装置开关与「延迟来源」是两个独立旋钮（v13 拆开，别再用一个 bDemoAutoAttack 兼管）：
+	//   rewind.DemoDrive      —— 登记 Pawn + 驱动靶子（物理装置）
+	//   rewind.DemoFakeAttack —— 定时假攻击（会灌日志，标定时必须关）
+	//   rewind.DemoRttMs      —— 延迟覆盖（-1 = 走真实 ping × LatencyScale）
+	// 注意：关掉 DemoDrive 后 RecordSnapshots 照常执行，只是 SnapshotBuffers 为空而空转。
+	if (CVarDemoDrive.GetValueOnGameThread() == 0)
+	{
+		return;
+	}
+
+	// Demo：先发现 Pawn 并登记，再灌移动制造位置差，最后（可选）定时做回拨判定。
+	DemoDiscoverTimer += DeltaTime;
+	if (DemoDiscoverTimer >= 1.0f)
+	{
+		DemoDiscoverTimer = 0.0f;
+		DemoDiscoverAndRegister();
+	}
+
+	DemoDriveTarget(DeltaTime);
+
+	if (CVarDemoFakeAttack.GetValueOnGameThread() != 0)
+	{
+		DemoAttackTimer += DeltaTime;
+		const float Interval = FMath::Max(0.1f, CVarDemoAttackInterval.GetValueOnGameThread());
+		if (DemoAttackTimer >= Interval)
+		{
+			DemoAttackTimer = 0.0f;
+			DoDemoAttack();
+		}
+	}
+}
+
+TStatId URewindSubsystem::GetStatId() const
+{
+	RETURN_QUICK_DECLARE_CYCLE_STAT(URewindSubsystem, STATGROUP_Tickables);
+}
+
+bool URewindSubsystem::IsRunningAuthority() const
+{
+	const UWorld* World = GetWorld();
+	return World && World->GetNetMode() != NM_Client;
+}
+
+void URewindSubsystem::RegisterTarget(const AActor* Target)
+{
+	if (!Target || !IsRunningAuthority())
+	{
+		return;
+	}
+	SnapshotBuffers.FindOrAdd(TWeakObjectPtr<const AActor>(Target)).Reset();
+}
+
+void URewindSubsystem::UnregisterTarget(const AActor* Target)
+{
+	if (!Target)
+	{
+		return;
+	}
+	SnapshotBuffers.Remove(TWeakObjectPtr<const AActor>(Target));
+}
+
+void URewindSubsystem::RecordSnapshots()
+{
+	for (auto It = SnapshotBuffers.CreateIterator(); It; ++It)
+	{
+		const AActor* Target = It.Key().Get();
+		if (!Target)
+		{
+			It.RemoveCurrent(); // 目标已销毁，移除悬挂条目
+			continue;
+		}
+
+		FNetSnapshot Snap;
+		Snap.Tick = TickIndex;
+		Snap.Timestamp = ServerTimeSeconds;
+		Snap.Transform = Target->GetActorTransform();
+
+		if (const UCapsuleComponent* Capsule = Target->FindComponentByClass<UCapsuleComponent>())
+		{
+			Snap.CapsuleRadius = Capsule->GetScaledCapsuleRadius();
+			Snap.CapsuleHalfHeight = Capsule->GetScaledCapsuleHalfHeight();
+			Snap.bCrouched = false; // TODO(Phase 2): 从角色蹲伏态读取
+		}
+
+		It.Value().Record(Snap, ServerTimeSeconds);
+	}
+}
+
+double URewindSubsystem::ComputeRewindTime(double AttackerPingMs, double LerpMilliseconds) const
+{
+	using namespace RewindConstants;
+
+	// 延迟来源判定：**看「有没有覆盖」而不是「demo 装置开没开」**（v13 的关键改动）。
+	// 这样才能同时做到「靶子还在动」+「走真实 ping × LatencyScale」——
+	// 用 rewind.DemoDrive 1 + rewind.DemoRttMs -1 即可，两者不再是互斥的同一个标志。
+	const double DemoRttMs = static_cast<double>(CVarDemoRttMs.GetValueOnGameThread());
+
+	double LatencySeconds = 0.0;
+	if (DemoRttMs >= 0.0)
+	{
+		// demo 覆盖：固定往返延迟，1:1 计入回退量（不乘 LatencyScale）
+		LatencySeconds = FMath::Max(0.0, DemoRttMs / 1000.0);
+	}
+	else
+	{
+		const double Scale = static_cast<double>(CVarLatencyScale.GetValueOnGameThread());
+		// 哨兵门禁：不能只靠 checkf —— 断言在 Shipping 会被移除，发行版就成了「静默少补」，
+		// 而那和「延迟补偿没生效」「取错 P0 的 ping（=0）」是同一种症状，极难查。
+		if (!(Scale > 0.0))
+		{
+			UE_LOG(LogRewindSubsystem, Error,
+				TEXT("LatencyScaleUncalibrated 未标定（%.3f）：按 PLAN §5 做 Phase 3 两阶段标定；本次回退量按 0 处理"), Scale);
+			return ServerTimeSeconds;   // 回退量 0：故障显式可见，而不是悄悄少补
+		}
+		// LatencySeconds（目标 = 真实 RTT，秒）= ExactPing（毫秒）* Scale
+		LatencySeconds = FMath::Max(0.0, AttackerPingMs * Scale);
+	}
+
+	// 客户端上报的 lerp_msec 分级钳制：只钳上界，不因合法高延迟刷屏（告警分级见 PLAN §3.3.1）
+	const double LerpSeconds = FMath::Clamp(LerpMilliseconds / 1000.0, 0.0, MaxInterpWindow);
+
+	const double Raw = ServerTimeSeconds - LatencySeconds - LerpSeconds;
+	const double Lower = ServerTimeSeconds - MaxRewind;
+	const double Upper = ServerTimeSeconds - MinRewind;
+	return FMath::Clamp(Raw, Lower, Upper);
+}
+
+bool URewindSubsystem::SampleHistory(const AActor* Target, double RewindTime, FNetSnapshot& OutSample, bool& bOutUsedOldestFallback) const
+{
+	if (!Target)
+	{
+		bOutUsedOldestFallback = false;
+		return false;
+	}
+
+	const FSnapshotBuffer* Buffer = SnapshotBuffers.Find(TWeakObjectPtr<const AActor>(Target));
+	if (!Buffer)
+	{
+		bOutUsedOldestFallback = false;
+		return false;
+	}
+
+	return Buffer->Sample(RewindTime, OutSample, bOutUsedOldestFallback);
+}
+
+void URewindSubsystem::CollectAffectedTargets(TArray<const AActor*>& OutTargets) const
+{
+	OutTargets.Reset();
+	for (const TPair<TWeakObjectPtr<const AActor>, FSnapshotBuffer>& Pair : SnapshotBuffers)
+	{
+		if (const AActor* Target = Pair.Key.Get())
+		{
+			OutTargets.Add(Target);
+		}
+	}
+}
+
+void URewindSubsystem::DemoDiscoverAndRegister()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	int32 Found = 0;
+	for (TActorIterator<APawn> It(World); It; ++It)
+	{
+		APawn* Pawn = *It;
+		if (!Pawn)
+		{
+			continue;
+		}
+		if (!SnapshotBuffers.Contains(TWeakObjectPtr<const AActor>(Pawn)))
+		{
+			RegisterTarget(Pawn);
+			UE_LOG(LogRewindSubsystem, Log, TEXT("[REWIND-DEMO] registered target %s (class=%s)"),
+				*Pawn->GetName(), *Pawn->GetClass()->GetName());
+		}
+
+		// 固定选第一个发现的可控 Pawn 当靶子，之后驱动/判定都用同一个，避免 TMap 顺序抖动。
+		const APawn* CurrentTarget = Cast<APawn>(DemoTarget.Get());
+		if (!CurrentTarget)
+		{
+			DemoTarget = Pawn;
+			bDemoBaseCaptured = false;
+		}
+		++Found;
+	}
+
+	if (Found > 0)
+	{
+		UE_LOG(LogRewindSubsystem, Log, TEXT("[REWIND-DEMO] pawns found=%d buffers=%d"), Found, SnapshotBuffers.Num());
+	}
+}
+
+void URewindSubsystem::DemoDriveTarget(float DeltaTime)
+{
+	AActor* TargetActor = const_cast<AActor*>(DemoTarget.Get());
+	APawn* Pawn = Cast<APawn>(TargetActor);
+	if (!Pawn)
+	{
+		return;
+	}
+
+	if (!bDemoBaseCaptured)
+	{
+		DemoBaseLocation = Pawn->GetActorLocation();
+		DemoDriveOffset = 0.0f;
+		DemoDriveDirection = 1.0f;
+		bDemoBaseCaptured = true;
+		UE_LOG(LogRewindSubsystem, Log, TEXT("[REWIND-DEMO] demo target=%s base=%s"),
+			*Pawn->GetName(), *DemoBaseLocation.ToString());
+	}
+
+	// 沿 Y 轴三角波往返：垂直于下面的 X 轴攻击线。
+	// 用 SetActorLocation 而非 AddMovementInput —— 服务器世界直接定位，绕开 CMC 碰撞/地面检测把靶子卡死的问题。
+	// CVar 没有 ClampMin，这里自己兜下限（Range 太小靶子几乎不动；Speed 负值会反向驱动）。
+	const float Range = FMath::Max(50.0f, CVarDemoDriveRange.GetValueOnGameThread());
+	const float Speed = FMath::Max(0.0f, CVarDemoDriveSpeed.GetValueOnGameThread());
+	DemoDriveOffset += DemoDriveDirection * Speed * DeltaTime;
+	if (DemoDriveOffset >= Range)
+	{
+		DemoDriveOffset = Range;
+		DemoDriveDirection = -1.0f;
+	}
+	else if (DemoDriveOffset <= -Range)
+	{
+		DemoDriveOffset = -Range;
+		DemoDriveDirection = 1.0f;
+	}
+
+	const FVector NewLoc(DemoBaseLocation.X, DemoBaseLocation.Y + DemoDriveOffset, DemoBaseLocation.Z);
+	Pawn->SetActorLocation(NewLoc, /*bSweep=*/false, nullptr, ETeleportType::TeleportPhysics);
+}
+
+void URewindSubsystem::DoDemoAttack()
+{
+	const AActor* Target = DemoTarget.Get();
+	if (!Target || !bDemoBaseCaptured)
+	{
+		UE_LOG(LogRewindSubsystem, Warning, TEXT("[REWIND-DEMO] attack skipped: no registered target"));
+		return;
+	}
+
+	const double LerpMs = static_cast<double>(RewindConstants::InterpWindowDemo) * 1000.0;
+	const double RewindTime = ComputeRewindTime(0.0, LerpMs);
+	const double BackMs = (ServerTimeSeconds - RewindTime) * 1000.0;
+
+	FNetSnapshot Hist;
+	bool bFallback = false;
+	if (!SampleHistory(Target, RewindTime, Hist, bFallback))
+	{
+		UE_LOG(LogRewindSubsystem, Warning, TEXT("[REWIND-DEMO] attack skipped: no snapshot for %s"), *Target->GetName());
+		return;
+	}
+
+	const FVector HistLoc = Hist.Transform.GetLocation();
+	const FVector CurLoc = Target->GetActorLocation();
+	const float DeltaCm = FVector::Dist(HistLoc, CurLoc);
+
+	// 攻击线瞄准「玩家过去看到的历史位置」：以历史点为线段末端，Aim 沿 X。
+	// 靶子沿 Y 移动 → 历史点在线上必命中，当前点已垂直偏离线 → 打不中。这就是 rewind 要救的情形。
+	const FVector Aim = FVector::XAxisVector;
+	const FVector Origin = HistLoc - Aim * 200.0f;
+	const float AttackRange = 300.0f;
+	const float AttackRadius = 40.0f;
+
+	const bool bHitHistorical = UHitTest::DoHitTest(Hist, Origin, Aim, AttackRange, AttackRadius);
+
+	FNetSnapshot Current;
+	Current.Tick = TickIndex;
+	Current.Timestamp = ServerTimeSeconds;
+	Current.Transform = Target->GetActorTransform();
+	Current.CapsuleRadius = Hist.CapsuleRadius;
+	Current.CapsuleHalfHeight = Hist.CapsuleHalfHeight;
+	const bool bHitCurrent = UHitTest::DoHitTest(Current, Origin, Aim, AttackRange, AttackRadius);
+
+	// div=1 表示「历史命中、当前未命中」——这正是 rewind 要救的情形；div=0 表示本次两边一致。
+	const int32 Divergence = (bHitHistorical && !bHitCurrent) ? 1 : 0;
+
+	// Demo 可观测性：把判定线和两个判定点画出来，让「历史命中 vs 当前未命中」眼睛能看见。
+	// 只在服务器世界画（Listen Server 下 P0 窗口=服务器可见；P1 客户端窗口看不到，符合服务器权威）。
+	const UWorld* World = GetWorld();
+	if (World)
+	{
+		const float DrawLife = FMath::Max(0.1f, CVarDemoAttackInterval.GetValueOnGameThread());
+		const FVector LineEnd = Origin + Aim * AttackRange;
+		// 分歧时整条线变红做强调，无分歧时青色；厚度加粗方便在 PIE 窗口看清。
+		const FColor LineColor = (Divergence == 1) ? FColor::Red : FColor::Cyan;
+		DrawDebugLine(World, Origin, LineEnd, LineColor, false, DrawLife, 0, 2.0f);
+		// 命中判定形状：以历史点为轴心的胶囊近似（画球），绿=命中、红=未命中。
+		const float PointRadius = FMath::Max(12.0f, Hist.CapsuleRadius);
+		DrawDebugSphere(World, HistLoc, PointRadius, 12, bHitHistorical ? FColor::Green : FColor::Red, false, DrawLife, 0, 2.0f);
+		DrawDebugSphere(World, CurLoc, PointRadius, 12, bHitCurrent ? FColor::Green : FColor::Red, false, DrawLife, 0, 2.0f);
+		// 文字标注：历史/当前各贴一个，直观看哪个被打中。
+		DrawDebugString(World, HistLoc + FVector(0.0f, 0.0f, 30.0f),
+			bHitHistorical ? TEXT("HIST: HIT") : TEXT("HIST: MISS"), nullptr,
+			bHitHistorical ? FColor::Green : FColor::Red, DrawLife, true);
+		DrawDebugString(World, CurLoc + FVector(0.0f, 0.0f, 30.0f),
+			bHitCurrent ? TEXT("CUR: HIT") : TEXT("CUR: MISS"), nullptr,
+			bHitCurrent ? FColor::Green : FColor::Red, DrawLife, true);
+	}
+
+	UE_LOG(LogRewindSubsystem, Warning,
+		TEXT("[REWIND-DEMO] now=%.3f rewind=%.3f back=%.1fms | hist=%s cur=%s delta=%.1fcm | hit@history=%d hit@current=%d div=%d fallback=%d"),
+		ServerTimeSeconds, RewindTime, BackMs,
+		*HistLoc.ToString(), *CurLoc.ToString(), DeltaCm,
+		bHitHistorical ? 1 : 0, bHitCurrent ? 1 : 0, Divergence, bFallback ? 1 : 0);
+}

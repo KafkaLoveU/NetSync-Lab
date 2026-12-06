@@ -1,0 +1,28 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
+
+/**
+ * Rewind / Demo 的运行时 CVar 声明。
+ * 定义在 RewindSubsystem.cpp，**不带 static**（跨 TU 引用需要外部链接）。
+ *
+ * 为什么用 CVar 而不是 UPROPERTY(EditAnywhere)：
+ *  - URewindSubsystem 是 UTickableWorldSubsystem，不是 Actor / 蓝图资产，细节面板没有入口，
+ *    EditAnywhere 在标定现场根本拿不到手；
+ *  - 标定要反复切值对比，CVar 能在 PIE 运行时直接敲，也能固化进 DefaultEngine.ini。
+ *
+ * ECVF_Cheat：Shipping（无 cheats）下不可改，只吃默认值。本项目不打包发行，可忽略。
+ *
+ * 跨 TU 用法：DebugAttackDriver.cpp 里 `#include "Rewind/RewindCVars.h"` 后直接用。
+ */
+
+extern TAutoConsoleVariable<float> CVarLatencyScale;
+extern TAutoConsoleVariable<int32> CVarDemoDrive;
+extern TAutoConsoleVariable<int32> CVarDemoFakeAttack;
+extern TAutoConsoleVariable<float> CVarDemoRttMs;
+extern TAutoConsoleVariable<float> CVarDemoAttackInterval;
+extern TAutoConsoleVariable<float> CVarDemoDriveRange;
+extern TAutoConsoleVariable<float> CVarDemoDriveSpeed;

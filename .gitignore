@@ -1,0 +1,35 @@
+# ── Unreal Engine 构建产物 ──
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+Build/Receipts/
+*.target
+*.modules
+*.buildreceipt
+
+# ── Visual Studio ──
+.vs/
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.pdb
+*.obj
+*.ipch
+
+# ── 备份与临时文件 ──
+*.bak-*
+_build_step1.log
+
+# ── 工作区工具目录（本地环境，不属于项目内容）──
+.reasonix/
+.workbuddy/
+
+# ── 第三方 MCP 调试插件（MIT，见 https://github.com/uuuuzz/yes-ue-mcp）──
+NetSyncLab/Plugins/YesUeMcp
+
+# ── 文档生成的一次性脚本产物（本地保留，不入库）──
+output/

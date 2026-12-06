@@ -1,0 +1,182 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#include "AttackComponent.h"
+
+#include "Net/UnrealNetwork.h"
+#include "Engine/World.h"
+#include "Rewind/RewindSubsystem.h"
+#include "HitTest.h"
+#include "Rewind/RewindTypes.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerState.h"
+#include "HAL/IConsoleManager.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogAttackComponent, Log, All);
+
+// 攻击几何：标定期要放大范围（靶子振幅 ±600 时最远 632cm > 300），做成 CVar 免得每次重编译。
+// 半径 40 + 靶子胶囊半径 34 = 74cm 判定容差（Step 3 的判别力按它算）。
+static TAutoConsoleVariable<float> CVarAttackRange(TEXT("combat.AttackRange"), 300.0f,
+	TEXT("攻击扫掠距离(cm)。标定期设 700：靶子振幅 ±600 时最远距离可达 632cm。"), ECVF_Cheat);
+static TAutoConsoleVariable<float> CVarAttackRadius(TEXT("combat.AttackRadius"), 40.0f,
+	TEXT("攻击形状半径(cm)。与靶子胶囊半径 34 相加构成 74cm 容差。"), ECVF_Cheat);
+
+UAttackComponent::UAttackComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+	// 光 Actor 复制不够：组件自身不复制，Server RPC 会被静默丢弃。
+	SetIsReplicated(true);
+}
+
+void UAttackComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	// Seq 队列不复制：ack 走 Client RPC，避免把整条队列同步给所有人。
+}
+
+void UAttackComponent::StartAttack(const FVector& InAim)
+{
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+
+	if (Owner->HasAuthority())
+	{
+		// 本地权威玩家（Listen Server 的 P0）看到的就是实时世界，view 延迟为 0 → 回退量应为 0。
+		// 这里 LerpMilliseconds = 0 是刻意的（不是"只剩 I"）：I 也没了才对。
+		ServerResolveAttack(NextSeq++, 0.f, InAim);
+		return;
+	}
+
+	// 攻击是离散事件：挂未确认队列，靠 ack 清理；Server RPC 走不可靠。
+	const int32 Seq = NextSeq++;
+	PendingSeqs.Add(Seq);
+	ServerAttack(Seq, RewindConstants::InterpWindowDemo * 1000.0, FVector_NetQuantizeNormal(InAim));
+
+	// TODO(Phase 3): 启动 ResendTimerHandle 周期性重发 PendingSeqs（未 ack 全保留），
+	// 设上限（如 96）与超时丢弃，防队列无限膨胀。
+}
+
+bool UAttackComponent::ServerAttack_Validate(int32 Seq, float LerpMilliseconds, FVector_NetQuantizeNormal Aim)
+{
+	// 值域级校验：数值有限、Seq 为正、aim 长度在合理区间。
+	// 不用 IsNormalized()：FVector_NetQuantizeNormal 量化后长度有偏差，会把合法 aim 误杀。
+	const float AimLenSq = Aim.SizeSquared();
+	return FMath::IsFinite(LerpMilliseconds)
+		&& Seq > 0
+		&& FMath::IsFinite(AimLenSq)
+		&& AimLenSq > 0.5f && AimLenSq < 2.0f
+		&& LerpMilliseconds >= 0.0;
+}
+
+void UAttackComponent::ServerAttack_Implementation(int32 Seq, float LerpMilliseconds, FVector_NetQuantizeNormal Aim)
+{
+	if (Seq <= LastProcessedSeq)
+	{
+		return; // 幂等：重复/陈旧指令（ack 丢失导致的重发）直接丢弃
+	}
+	LastProcessedSeq = Seq;
+
+	// TODO(Phase 3): aim 有界校验（与服务器记录的历史朝向夹角上限 MaxAimDeviationDeg=90°），
+	// 非法值丢弃并记可疑；origin 由服务器 GetActorEyesViewPoint() 构造，不用客户端传的。
+	const FVector ValidatedAim = Aim.GetSafeNormal();
+	ServerResolveAttack(Seq, LerpMilliseconds, ValidatedAim);
+
+	ClientAckAttack(Seq);
+}
+
+void UAttackComponent::ServerResolveAttack(int32 Seq, float LerpMilliseconds, const FVector& ValidatedAim)
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	URewindSubsystem* Rewind = World->GetSubsystem<URewindSubsystem>();
+	if (!Rewind)
+	{
+		UE_LOG(LogAttackComponent, Warning, TEXT("ServerResolveAttack: URewindSubsystem 不存在（客户端世界或配置异常）"));
+		return;
+	}
+
+	// 取**攻击方自己**的 ExactPing（P0 是本地玩家 = 0，绝不能取靶子的）。
+	// GetPingInMilliseconds() 直接返回 ExactPing，单位毫秒、语义 RTT。
+	// 链：NetConnection 的 RTT = CurrentTime − OutLagTime → PlayerState.cpp:50 InPingInMs = InPing*1000
+	//   → :85 ExactPing = Sum/Count（毫秒）→ :438-443 GetPingInMilliseconds() return ExactPing。
+	// 注意它是 4 桶约 1 秒的滑动平均、不是瞬时 RTT：标定时必须 net.PktLagVariance = 0。
+	// 另：net.PingExcludeFrameTime 若为 1 会再扣服务器帧时间（引擎默认 0，别动）。
+	double AttackerPingMs = 0.0;
+	if (const APawn* PingOwner = Cast<APawn>(GetOwner()))
+	{
+		if (const APlayerState* PS = PingOwner->GetPlayerState())
+		{
+			AttackerPingMs = static_cast<double>(PS->GetPingInMilliseconds());
+		}
+	}
+
+	const double RewindTime = Rewind->ComputeRewindTime(AttackerPingMs, static_cast<double>(LerpMilliseconds));
+
+	UE_LOG(LogAttackComponent, Log, TEXT("Seq=%d ping=%.1fms rewind_time=%.6f serverNow=%.6f aim=%s"),
+		Seq, AttackerPingMs, RewindTime, Rewind->GetServerTimeSeconds(), *ValidatedAim.ToString());
+
+	// 接通判定体：对每个登记在册的目标取历史位置，服务器**主动**做形状查询。
+	// 不动实体、无需 restore（历史 FTransform 直接进 query）。
+	const APawn* AttackOwner = Cast<APawn>(GetOwner());
+	FVector EyeLoc = FVector::ZeroVector;
+	FRotator EyeRot = FRotator::ZeroRotator;
+	if (AttackOwner)
+	{
+		AttackOwner->GetActorEyesViewPoint(EyeLoc, EyeRot);
+	}
+
+	const float RangeCm = CVarAttackRange.GetValueOnGameThread();
+	const float RadiusCm = CVarAttackRadius.GetValueOnGameThread();
+
+	TArray<const AActor*> Targets;
+	Rewind->CollectAffectedTargets(Targets);
+	for (const AActor* Target : Targets)
+	{
+		if (!Target || Target == GetOwner())
+		{
+			continue;
+		}
+
+		FNetSnapshot Snap;
+		bool bFallback = false;
+		if (!Rewind->SampleHistory(Target, RewindTime, Snap, bFallback))
+		{
+			continue;
+		}
+		if (bFallback)
+		{
+			UE_LOG(LogAttackComponent, Warning, TEXT("Seq=%d 目标 %s 取了边界退化帧"), Seq, *GetNameSafe(Target));
+		}
+
+		const bool bHit = UHitTest::DoHitTest(Snap, EyeLoc, ValidatedAim, RangeCm, RadiusCm);
+		UE_LOG(LogAttackComponent, Log, TEXT("Seq=%d target=%s hit=%d histLoc=%s"),
+			Seq, *GetNameSafe(Target), bHit ? 1 : 0, *Snap.Transform.GetLocation().ToCompactString());
+	}
+}
+
+void UAttackComponent::ClientAckAttack_Implementation(int32 AckedSeq)
+{
+	HandleAck(AckedSeq);
+}
+
+void UAttackComponent::HandleAck(int32 AckedSeq)
+{
+	AckedSeq = FMath::Max(AckedSeq, LastAckedSeq);
+	LastAckedSeq = AckedSeq;
+	PendingSeqs.RemoveAll([AckedSeq](int32 S) { return S <= AckedSeq; });
+}
+
+void UAttackComponent::ResendPending()
+{
+	if (PendingSeqs.Num() == 0)
+	{
+		return;
+	}
+	// TODO(Phase 3): 对 PendingSeqs 逐条重发 ServerAttack，带超时上限。
+}

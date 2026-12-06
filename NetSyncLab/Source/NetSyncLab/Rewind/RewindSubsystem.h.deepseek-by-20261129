@@ -1,0 +1,104 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "SnapshotBuffer.h"
+#include "RewindSubsystem.generated.h"
+
+class AActor;
+
+/**
+ * 服务器权威的 rewind 子系统。
+ *
+ * 只依赖 AActor / FTransform / 碰撞体尺寸 / 时间戳，不依赖 GAS、角色子类、游戏逻辑。
+ *
+ * 关键落地约束（PLAN v6.0 §2）：
+ *  - 必须是 UTickableWorldSubsystem：普通 UWorldSubsystem 默认不 Tick，快照不会记录。
+ *  - ShouldCreateSubsystem(UObject* Outer) const：UE 5.6 真签名；先调 Super 做 world type 校验，
+ *    再叠加 NetMode != NM_Client，只在服务器创建。
+ *  - GetStatId() 是 PURE_VIRTUAL，必须实现，否则链接失败。
+ *  - Initialize / Deinitialize 必须转发 Super（否则 tick 不会正确启停）。
+ *  - 时间轴：ServerTimeSeconds += (double)DeltaSeconds；++TickIndex 仅用于对齐/校验、不参与累加。
+ *    绝不使用 float 的 GetTimeSeconds() 塞进 double（精度已丢）。
+ *
+ * Demo 装置（三个独立 CVar，声明见 RewindCVars.h；v13 起不再用一个 bDemoAutoAttack 兼管）：
+ *  - rewind.DemoDrive：自动发现并登记 Pawn + 驱动靶子沿 Y 轴（垂直攻击线）往返
+ *  - rewind.DemoFakeAttack：定时做一次回拨判定，把「按历史位置命中 vs 按当前位置命中」对照打进日志
+ *  - rewind.DemoRttMs：延迟覆盖（-1 = 不覆盖，走真实 ping × LatencyScaleUncalibrated）
+ * 标定口径 = `rewind.DemoDrive 1` + `rewind.DemoFakeAttack 0` + `rewind.DemoRttMs -1`。
+ */
+UCLASS()
+class NETSYNCLAB_API URewindSubsystem : public UTickableWorldSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	// ~begin UTickableWorldSubsystem / FTickableGameObject
+	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+	virtual void Tick(float DeltaTime) override;
+	virtual TStatId GetStatId() const override;
+	// ~end
+
+	/** 登记一个需要记录历史的服务器权威目标。客户端调用无效。 */
+	void RegisterTarget(const AActor* Target);
+	void UnregisterTarget(const AActor* Target);
+
+	/** 返回服务器自建 double 时间轴当前值（秒）。 */
+	double GetServerTimeSeconds() const { return ServerTimeSeconds; }
+	int64 GetTickIndex() const { return TickIndex; }
+
+	/**
+	 * 回拨时刻（服务器算）：
+	 *   clamp(ServerNow - RTT/2 - InterpWindow, ServerNow - MaxRewind, ServerNow - MinRewind)
+	 * @param AttackerPingMs 攻击方 P1 的 ExactPing 读数（毫秒）。绝不传靶子 P0 的 0。
+	 * @param LerpMilliseconds 客户端上报的插值窗口（毫秒），按分级钳到 [0, MaxInterpWindow]。
+	 */
+	double ComputeRewindTime(double AttackerPingMs, double LerpMilliseconds) const;
+
+	/** 在指定目标的历史缓冲里按 RewindTime 插值取样。bOutUsedOldestFallback=true 时调用方记 warning。 */
+	bool SampleHistory(const AActor* Target, double RewindTime, FNetSnapshot& OutSample, bool& bOutUsedOldestFallback) const;
+
+	/** 列出当前登记在册的目标（只暴露 key，不暴露 FSnapshotBuffer 内部结构）。 */
+	void CollectAffectedTargets(TArray<const AActor*>& OutTargets) const;
+
+private:
+	/** 仅服务器实例做快照记录；客户端实例（若被创建）直接返回。 */
+	bool IsRunningAuthority() const;
+
+	void RecordSnapshots();
+
+	// ~begin Demo 模式（Phase 0/2 可观测性，Phase 3 标定后可整体关掉）
+	/** 自动发现 Pawn + 灌移动 + 定时回拨判定并打日志。 */
+	void DemoDiscoverAndRegister();
+	void DemoDriveTarget(float DeltaTime);
+	void DoDemoAttack();
+	// ~end
+
+	/** 每服务器 tick 累加的连续 double 轴（秒）。 */
+	double ServerTimeSeconds = 0.0;
+	/** 只做对齐/校验，绝不参与时间累加。 */
+	int64 TickIndex = 0;
+
+	/** 每个目标一条缓冲。TWeakObjectPtr 防止目标销毁后悬挂。 */
+	TMap<TWeakObjectPtr<const AActor>, FSnapshotBuffer> SnapshotBuffers;
+
+	// Demo 参数已全部改 CVar（声明见 RewindCVars.h，定义在 .cpp）：
+	//   rewind.DemoDrive / DemoFakeAttack / DemoRttMs / DemoAttackInterval / DemoDriveRange / DemoDriveSpeed
+	// 为什么不用 UPROPERTY(EditAnywhere)：UTickableWorldSubsystem 不是 Actor / 蓝图资产，
+	// 细节面板没有入口，标定现场拿不到手；CVar 能在 PIE 运行时直接敲、也能固化进 ini。
+
+	float DemoDiscoverTimer = 0.0f;
+	float DemoAttackTimer = 0.0f;
+	float DemoDriveDirection = 1.0f;
+	float DemoDriveOffset = 0.0f;
+
+	/** Demo：驱动与判定固定用同一个靶子，避免 TMap 遍历顺序不定导致抖动。 */
+	TWeakObjectPtr<const AActor> DemoTarget;
+	/** Demo：靶子初始位置，攻击线固定按它构造（沿 X，Y/Z 等于基准）。 */
+	FVector DemoBaseLocation = FVector::ZeroVector;
+	bool bDemoBaseCaptured = false;
+};
